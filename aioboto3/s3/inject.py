@@ -494,6 +494,11 @@ async def upload_fileobj(
             if Processing:
                 multipart_payload = Processing(multipart_payload)
 
+            # Botocore wraps bytes in a rewindable stream. A large bytearray
+            # goes directly to aiohttp and triggers a ResourceWarning.
+            if isinstance(multipart_payload, bytearray):
+                multipart_payload = bytes(multipart_payload)
+
             await io_queue.put({'Body': multipart_payload, 'Bucket': Bucket, 'Key': Key,
                                 'PartNumber': part, 'UploadId': upload_id, **upload_part_args})
             logger.debug('Added part to io_queue')

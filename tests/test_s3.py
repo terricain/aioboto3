@@ -215,6 +215,32 @@ async def test_s3_upload_fileobj_async(s3_client, bucket_name, region):
 
 
 @pytest.mark.asyncio
+@pytest.mark.filterwarnings(
+    'error:Sending a large body directly:ResourceWarning'
+)
+async def test_s3_upload_fileobj_large_parts(s3_client, bucket_name, region):
+    await s3_client.create_bucket(
+        Bucket=bucket_name,
+        CreateBucketConfiguration={'LocationConstraint': region}
+    )
+    part_size = 5 * 1024 * 1024
+    config = S3TransferConfig(
+        multipart_threshold=part_size, multipart_chunksize=part_size
+    )
+    data = b'a' * part_size + b'tail'
+    progress = []
+
+    await s3_client.upload_fileobj(
+        BytesIO(data), bucket_name, 'test_file',
+        Config=config, Callback=progress.append
+    )
+
+    assert sorted(progress) == [4, part_size]
+    resp = await s3_client.get_object(Bucket=bucket_name, Key='test_file')
+    assert (await resp['Body'].read()) == data
+
+
+@pytest.mark.asyncio
 async def test_s3_upload_fileobj_async_multipart(s3_client, bucket_name, region):
     await s3_client.create_bucket(Bucket=bucket_name, CreateBucketConfiguration={'LocationConstraint': region})
 
