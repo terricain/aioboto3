@@ -12,9 +12,11 @@ from aiobotocore.context import with_current_context
 from botocore.exceptions import ClientError
 from botocore.useragent import register_feature_id
 from boto3 import utils
+from boto3.exceptions import RetriesExceededError
 from boto3.s3.transfer import S3TransferConfig, S3Transfer
 from boto3.s3.inject import bucket_upload_file, bucket_download_file, bucket_copy, bucket_upload_fileobj, bucket_download_fileobj
 from s3transfer.upload import UploadSubmissionTask
+from s3transfer.utils import S3_RETRYABLE_DOWNLOAD_ERRORS
 from s3transfer.copies import CopySubmissionTask
 
 logger = logging.getLogger(__name__)
@@ -108,13 +110,26 @@ async def download_file(
         )
 
 
-async def _download_part(self, bucket: str, key: str, extraArgs: Dict[str, str], headers: Dict[str, str], start: int, file: AnyFileObject, semaphore: asyncio.Semaphore, write_lock: asyncio.Lock,
-                         callback=None, io_queue: Optional[asyncio.Queue] = None) -> None:
+async def _download_part(
+    self, bucket: str, key: str, extraArgs: Dict[str, str],
+    headers: Dict[str, str], start: int, file: AnyFileObject,
+    semaphore: asyncio.Semaphore, write_lock: asyncio.Lock,
+    num_download_attempts: int, callback=None,
+    io_queue: Optional[asyncio.Queue] = None
+) -> None:
     async with semaphore:  # limit number of concurrent downloads
-        response = await self.get_object(
-            Bucket=bucket, Key=key, Range=headers['Range'], **extraArgs
-        )
-        content = await response['Body'].read()
+        for attempt in range(num_download_attempts):
+            try:
+                response = await self.get_object(
+                    Bucket=bucket, Key=key, Range=headers['Range'], **extraArgs
+                )
+                body = response['Body']
+                async with body:
+                    content = await body.read()
+                break
+            except S3_RETRYABLE_DOWNLOAD_ERRORS as exc:
+                if attempt + 1 == num_download_attempts:
+                    raise RetriesExceededError(exc) from exc
 
         # If stream is not seekable, return the offset and data so it can be queued up to be written
         if io_queue:
@@ -184,7 +199,8 @@ async def download_fileobj(
 
     :type Config: boto3.s3.transfer.TransferConfig
     :param Config: The transfer configuration to be used when performing the
-        download.
+        download. Each range gets up to num_download_attempts attempts
+        for retryable network and streaming errors.
     """
 
     Config = Config or S3TransferConfig()
@@ -279,7 +295,11 @@ async def download_fileobj(
             headers = {'Range': f'bytes={start}-{end - 1}'}
             # Create a task for each part download
             tasks.append(
-                _download_part(self, Bucket, Key, ExtraArgs, headers, start, Fileobj, semaphore, write_mutex, wrapper_callback, io_queue if not is_seekable else None)
+                _download_part(
+                    self, Bucket, Key, ExtraArgs, headers, start, Fileobj,
+                    semaphore, write_mutex, Config.num_download_attempts,
+                    wrapper_callback, io_queue if not is_seekable else None
+                )
             )
 
         # Run all the download tasks concurrently
