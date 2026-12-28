@@ -5,6 +5,8 @@ import tempfile
 from io import BytesIO
 from unittest.mock import AsyncMock
 
+from aiobotocore.response import AioReadTimeoutError
+from boto3.exceptions import RetriesExceededError
 from botocore.exceptions import ClientError
 from boto3.s3.transfer import S3TransferConfig
 import aiofiles
@@ -51,6 +53,67 @@ async def test_s3_download_fileobj(s3_client, bucket_name, region):
 
     fh.seek(0)
     assert fh.read() == data
+
+
+@pytest.mark.asyncio
+async def test_download_retries_only_failed_range(s3_client):
+    s3_client.head_object = AsyncMock(return_value={'ContentLength': 6})
+    failed = AsyncMock()
+    failed.read.side_effect = AioReadTimeoutError(endpoint_url='test')
+    first = AsyncMock()
+    first.read.return_value = b'abc'
+    second = AsyncMock()
+    second.read.return_value = b'def'
+    s3_client.get_object = AsyncMock(side_effect=[
+        {'Body': failed}, {'Body': first}, {'Body': second}
+    ])
+    config = S3TransferConfig(
+        multipart_chunksize=3, max_request_concurrency=1,
+        num_download_attempts=2
+    )
+    output = BytesIO()
+    progress = []
+
+    await s3_client.download_fileobj(
+        'bucket', 'key', output, Config=config, Callback=progress.append
+    )
+
+    assert output.getvalue() == b'abcdef'
+    assert progress == [3, 6]
+    ranges = [call.kwargs['Range']
+              for call in s3_client.get_object.await_args_list]
+    assert ranges == ['bytes=0-2', 'bytes=0-2', 'bytes=3-5']
+    failed.__aexit__.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('attempts', [1, 3])
+async def test_download_attempts_exhausted(s3_client, attempts):
+    s3_client.head_object = AsyncMock(return_value={'ContentLength': 3})
+    error = AioReadTimeoutError(endpoint_url='test')
+    s3_client.get_object = AsyncMock(side_effect=error)
+    config = S3TransferConfig(num_download_attempts=attempts)
+    output = BytesIO()
+
+    with pytest.raises(RetriesExceededError) as exc:
+        await s3_client.download_fileobj(
+            'bucket', 'key', output, Config=config
+        )
+
+    assert exc.value.last_exception is error
+    assert s3_client.get_object.await_count == attempts
+    assert output.getvalue() == b''
+
+
+@pytest.mark.asyncio
+async def test_download_does_not_retry_unexpected_error(s3_client):
+    s3_client.head_object = AsyncMock(return_value={'ContentLength': 3})
+    s3_client.get_object = AsyncMock(side_effect=ValueError('invalid range'))
+
+    with pytest.raises(ValueError, match='invalid range'):
+        await s3_client.download_fileobj('bucket', 'key', BytesIO())
+
+    s3_client.get_object.assert_awaited_once()
 
 
 @pytest.mark.asyncio
